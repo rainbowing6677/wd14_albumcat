@@ -8,7 +8,8 @@
 
 1. 电脑上起服务：`tools\albumcat.cmd serve`（默认 `:8899`；用 `--token` 时 App 里填同一串）。
 2. 装 fork 版 APK：一个包内含三种 ABI 的 Flutter 引擎，真机模拟器都能装；**v0.3.0 / v0.4.0 的包
-   在 arm64 真机上会一打开就退出，请用 v0.4.1 或更新**（本仓库不附 APK，构建见
+   在 arm64 真机上会一打开就退出，v0.5.0 的包只有 arm64 带引擎（模拟器与 32 位机不行），
+   请用 v0.6.1 或更新**（本仓库不附 APK，构建见
    [开发与验证](DEVELOPMENT.md#构建)）。
 3. Aves 里授权照片访问 → 右上角 ✨（`AI 打标签`）→ 填电脑地址（如 `http://192.168.1.10:8899`）→
    **开始打标签**。App 只对**当前集合里可见的**照片取缩略图，按 8 张一批、批内 4 路并发取图发给电脑。
@@ -46,8 +47,19 @@
   但标签解析仍然需要电脑。
 - 手机没装文本塔、电脑在线时，查询由电脑编码（`/encode_text`），延迟主要体现在这一趟 HTTP。
 
+**图上写着什么字**是同一趟里可选的一步：打标签页勾上「顺便认出图上的文字」才做 OCR（写进 `appOcr` 表）。
+它默认**不勾**——每张多约 1 秒，是不认字时的 7 倍（448 px 不认字 149 ms/张，认字 1.0–1.9 s/张）。勾上之后：
+
+- 搜索框输入文字会多一行「搜图片上的文字「初音未来」」，点了按子串查库、只留命中的图；
+- 想知道**某张图**上写了什么，打开这张图 → 右上角菜单 → **Info**，基本信息下面就是「图上文字」，
+  可以长按选中复制，落款写着引擎、行数和识别时间；
+- 打标收尾统计的最后一句是「N 张认出了文字」——扫过但没字也算 N 之外的一张（它记了空行，下次不再重扫）。
+- 读过的不再重复读：勾选框随时可以再打开，只为还没有 `appOcr` 行的图付钱。
+
+细节和实测耗时见 [图片文字识别](OCR.md)。
+
 设置项在 `lib/model/settings/modules/ai_tagging.dart`：地址、令牌、批大小 `8`、批内并发 `4`、最低分 `0.35`、
-是否连通用标签一起打 `false`。取缩略图走 Aves 自己的 debug MethodChannel
+是否连通用标签一起打 `false`、是否顺手认字 `false`。取缩略图走 Aves 自己的 debug MethodChannel
 （`deckers.thibault/aves/debug` 的 `getThumbnail`，release 里也无条件注册）。
 **默认那条路是「自己解图」**：App 直接用 `BitmapFactory` 解原文件（`inJustDecodeBounds` 先读尺寸 →
 power-of-two 采样 → `RGB_565` → 只缩到长边 448 **物理像素** → 按 EXIF 转正 → JPEG `quality = 88`），
@@ -151,6 +163,31 @@ REM 端口不是 8899 时：tools\allow_firewall.cmd 9000
 未必能和进程映像路径匹配上，而不匹配的表现就是"规则加了但没用"）；另外
 `netsh` 的输出语言**会随有没有控制台而变**（同一条查询在 shell 里回英文、在代码里回中文），
 所以 `src\albumcat\firewall.py` 是按中英双语解析的。
+
+### 打标打到一半电脑端就没了？是 CLIP × DirectML 的老坑
+
+症状：`测试连接` 偶尔通过，一开始打标就失败，多试几次连 `测试连接` 也过不去了。这时看
+电脑端——`serve` 进程已经不在了（终端里的窗口自己关了，或者 `Get-Process python` 空了），
+`serve` 的输出里最后一句往往是 `ConnectionResetError`。事件查看器 → Windows 日志 → 应用
+程序里能看到 `python.exe` 的「应用程序错误」：故障模块
+`onnxruntime_pybind11_state.pyd`、异常代码 `0xc0000005`。
+
+原因（最新代码已修）：Chinese-CLIP 的两个塔（`image_encoder.onnx`、`text_encoder.onnx`）
+分不到 DirectML 上，`InferenceSession` 抛 `E_INVALIDARG` 之后 onnxruntime 会自己退回 CPU；
+但那次失败的初始化会把进程里的 DML 提供程序留在半死状态，**之后同一进程里任何一个
+DirectML 会话再跑就访问冲突，整个 `serve` 瞬间消失**——插件的小分类头正好是后建的那个。
+
+修法在 `src/albumcat/semantic.py` 的 `SemanticEncoder._providers()`：CLIP 不再交给 DML，
+一律 CPU（单张约 60 ms，够用），WD14 与插件头继续吃 DirectML。拉最新代码重启
+`serve` 就行，配置不用改。
+
+自查：启动日志里应该有一行
+`chinese-clip runs on CPU: directml cannot partition these towers (device=auto, ...)`，
+并且**不该**再出现 `EP Error ... Falling back to ['CPUExecutionProvider']`。
+
+顺带一提：一台机器上两张网卡落在同一个网段（这台就是以太网 10.150.84.47 与
+WLAN 10.150.113.217 同属 10.150.0.0/16）时，回包可能从另一张卡出去，表现是「有时通有时
+不通」。这种情况用 `tools\albumcat.cmd serve --host <手机连的那个 IP>` 绑死出口。
 
 ### Aves 那一端，在设备上也是验过的
 

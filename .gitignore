@@ -13,10 +13,26 @@ models/
 
 # user photos used for testing -- never commit these
 samples/
+# labelled corpus for the /ui accuracy panel (--truth-dir); still people's photos
+meme_chahua_samples/
 
 # runtime state (journal, caches) -- added later. Anchored to the repo root so
 # it does not swallow source data such as src/albumcat/data/tag_zh.json.
-/data/
+#
+# Two exceptions, both for the classifier's training data:
+#   data/manifests/             paths + labels + train/val split, no image bytes
+#   data/datasets/kind8/*.jpg   the 10,819 training images themselves (~872 MB)
+# The pictures ARE committed on purpose: this repo has exactly two users and the
+# shared pool is the point. Feature caches (.npz) and the duplicate manifest stay
+# out -- both are rebuilt by tools\train_feature_plugin.py and
+# tools\build_kind_dataset.py, so there is no reason to carry 82 MB of them.
+/data/*
+!/data/manifests/
+!/data/datasets/
+/data/datasets/*
+!/data/datasets/kind8/
+/data/datasets/kind8/*.npz
+/data/datasets/kind8/manifest.jsonl
 
 # build outputs: the Aves fork's APK is a build artifact, not a source --
 # publish it as a GitHub Release asset instead. dist/ also holds the course

@@ -9,7 +9,7 @@
 ![app](https://img.shields.io/badge/相册-Aves%20fork-1f6feb)
 [![release](https://img.shields.io/github/v/release/Shuul0707/wd14_albumcat?label=release)](https://github.com/Shuul0707/wd14_albumcat/releases)
 
-> 手机端 APK 在 [Releases](https://github.com/Shuul0707/wd14_albumcat/releases)：一个包内含 arm64-v8a / armeabi-v7a / x86_64 三套 Flutter 引擎，真机和模拟器都能装（装过 v0.3.0/v0.4.0 的话请换 v0.4.1，前两个包在 arm64 真机上会一打开就退出）。
+> 手机端 APK 在 [Releases](https://github.com/Shuul0707/wd14_albumcat/releases)：一个包内含 arm64-v8a / armeabi-v7a / x86_64 三套 Flutter 引擎，真机和模拟器都能装（装过 v0.3.0/v0.4.0 的话请换新版，那两个包在 arm64 真机上会一打开就退出；v0.5.0 的包只在 arm64 里带引擎）。
 > 电脑端按下面[快速开始](#快速开始)跑起来，两边连同一个 Wi-Fi 就能开始打标签。
 
 手机里攒了几千张同人图和截图，想按角色翻，系统相册却只能按时间。albumcat 把
@@ -81,19 +81,47 @@ fork 的源码在 [aves/](aves/FORK.md)，改了哪些地方、怎么构建都�
 `1girl` 认成「女孩 / 单个女孩」，角色名连系列一起认（「东方的角色」= 东方 Project 全员）。
 融合打分的代码在 `aves/lib/services/hybrid_ranking.dart`，有 11 个单测钉住每一条规则。
 
+## 按图片类型筛
+
+两类人共用同一套标签，看的东西不一样：
+
+| 你想干的事 | 点哪里 |
+| --- | --- |
+| 找某个角色的插画、梗图、表情包 | `角色\|…` 里的角色名，或者直接搜「黑暗的初音未来」 |
+| 只整理收藏的插画，不想混进梗图/表情包/截图 | `插画` |
+
+`插画`、`梗图`、`照片`、`截图` 这四个互斥标签来自一个小分类头：WD14 抽出的 768 维特征**再拼上
+Chinese-CLIP 的 512 维**（就是语义搜索用的那个塔，一共 1,280 维）送进 4 类 softmax（20 KB，在
+`plugins/kind/`），一张图只会拿到一个；冠军置信度不到 0.5 就**一个都不给**——宁可留空，也不把
+真实照片塞进「插画」。它跟 WD14 的标签一起在 `/plan` 里返回，手机端不需要任何改动（现有 v0.6.x 就认）。
+验证集 2,170 张 87.6% 全对（纯 WD14 的上一版 87.1%，但「插画」那一类被判对的只有 79.7%）；动漫梗图不再冒充插画——这是这个头
+存在的唯一理由。数据来源（10,819 张、五类来源）、训练命令、阈值取舍、试过但没用的方向
+见 [图片类型分类](docs/CLASSIFIER.md)。
+
+它还会用**原图分辨率**补一刀：长边 ≤ 640 px 给小图加一点「梗图」置信度，≥ 2400 px 再压回去
+（`plugins/kind/plugin.json` 里的 `size_prior`，删掉就关）。手机端会连原图宽高一起报上来，
+所以分类器看到的 448 方图不会被当成真实尺寸。它在验证集上值 +0.9 个百分点（87.7% → 88.6%），
+在手上那 135 张留出图上是 +0.7（85.2% → 85.9%），主要救回被叫成插画的小梗图。
+
+想先自己看一眼分类到底准不准，不用装手机端：`tools\albumcat.cmd serve` 之后打开
+`http://127.0.0.1:8899/ui`。导入文件夹并建立索引后，可按 `插画 / 梗图 / 照片 / 截图` 筛选，
+也可按标签或自然语言搜索。点开单张可查看四类完整分数。
+启动时加 `--truth-dir 测试集目录`（按类别分的子文件夹，如 `chahua\ meme\ photo\ screenshoot\`），
+页面还会自己算准确度、给判错的图打红叉、可以只看判错的（详见 [图片类型分类](docs/CLASSIFIER.md)）。
+
 ## 快速开始
 
 ### 1. 电脑端
 
 ```bat
 python tools\download_model.py     REM 下模型（356 MB）到 models\vit\，默认走 hf-mirror
-tools\install_deps.cmd             REM 建 .venv 并装依赖；默认 onnxruntime-directml，加 --cpu 强制 CPU
+tools\install_deps.cmd             REM 建 .venv 并装依赖（含 OCR）；默认 onnxruntime-directml，加 --cpu 强制 CPU、--no-ocr 不要 OCR
 tools\albumcat.cmd doctor          REM 自检：模型、依赖、推理后端、插件
 tools\albumcat.cmd serve           REM 起手机要连的 HTTP 服务，默认 0.0.0.0:8899
 ```
 
 就这样跑最简单。想把它当包用（终端里直接 `albumcat`、能跑 `pytest`）：
-`pip install -e ".[dml,dev]"`，环境细节见 [参与开发](CONTRIBUTING.md)。
+`pip install -e ".[dml,dev,ocr]"`（`ocr` 那项就是读图上文字的引擎，见 [OCR](docs/OCR.md)），环境细节见 [参与开发](CONTRIBUTING.md)。
 
 先不碰手机，用本地图看效果：
 
@@ -106,7 +134,7 @@ tools\albumcat.cmd plan samples\
 
 ### 2. 手机端
 
-1. 装 fork 版 Aves：去 [Releases](https://github.com/Shuul0707/wd14_albumcat/releases) 下 APK（一个包三种 ABI 的引擎，真机模拟器通用，**认准 v0.4.1 或更新**），
+1. 装 fork 版 Aves：去 [Releases](https://github.com/Shuul0707/wd14_albumcat/releases) 下 APK（一个包三种 ABI 的引擎，真机模拟器通用，**认准 v0.6.1 或更新**），
    或者按 [aves/FORK.md](aves/FORK.md) 自己构建；装好授权照片访问；
 2. 右上角 ✨ → **AI 打标签** → 填电脑地址 `http://192.168.1.10:8899` → **开始打标签**；
 3. 打完到 **Tags** 页，`角色|…` 会出现在那里。
@@ -184,11 +212,13 @@ App 会先探你填的地址，探不通就换手机自己的回环地址 `http:
 src/albumcat/        服务端：配置 / WD14 推理 / 规则 / 插件 / Chinese-CLIP / HTTP 服务 / 命令行
 aves/                手机端：Aves 的 fork 源码（标签与语义向量存进它自己的 appTags / appVectors 表）
 tools/               命令行入口、构建与验证脚本（albumcat.cmd、aves_build.ps1、verify_aves_tags.py …）
-plugins/             插件目录（示例 + 训练产物）
+plugins/             插件目录（`kind/` 就是已训好的四类互斥头，其余是示例）
+data/datasets/kind8/ 分类器的训练图（10,819 张，约 790 MB（JPEG 原大小，压不动），clone 完就能直接重训）
+data/manifests/      同一批图的清单（路径 / 类别 / 来源 / train-val 归属）
 tests/               pytest：规则、标签字段映射、配置（`python -m pytest`，不用模型）
 docs/                延伸阅读与 UI 证据截图
 config.toml          全部配置项，注释齐全
-pyproject.toml       能 `pip install -e ".[dml,dev]"`，也带着 pytest 的配置
+pyproject.toml       能 `pip install -e ".[dml,dev]"`（要多带 `,ocr` 才有识字引擎），也带着 pytest 的配置
 .github/workflows/   CI：pytest + 仓库卫生（Flutter 侧手动触发）
 ```
 
@@ -203,8 +233,9 @@ pyproject.toml       能 `pip install -e ".[dml,dev]"`，也带着 pytest 的配
 | [手机端](docs/PHONE.md) | App 用法、连接排错、数据线备用通道、中断保护、真机烟测 |
 | [安装与用法](docs/USAGE.md) | 装依赖、下模型、配置、自检、标签格式 |
 | [插件](docs/PLUGINS.md) | 在 WD14 之后接自己的模型，训练一个角色插件 |
+| [图片类型分类](docs/CLASSIFIER.md) | 插画／梗图／照片／截图四类互斥头：数据、训练、指标、误判 |
 | [语义搜索](docs/SEMANTIC.md) | Chinese-CLIP 向量 + 中文标签对照表 + 混合检索（「黑暗的初音未来」怎么排） |
-| [图片文字识别](docs/OCR.md) | OCR 把图上的字变成可搜索索引：按张开启、实测耗时、手机端怎么搜 |
+| [图片文字识别](docs/OCR.md) | OCR 把图上的字变成可搜索索引：按张开启、实测耗时、手机端怎么搜、在哪看一张图的文字 |
 | [开发与验证](docs/DEVELOPMENT.md) | 验证脚本、目录树 |
 | [参与开发](CONTRIBUTING.md) | 环境、改完怎么验、代码风格、跟着上游升级、许可 |
 | [aves/FORK.md](aves/FORK.md) | 手机端 fork：相对上游改了什么、怎么构建、怎么升上游 |

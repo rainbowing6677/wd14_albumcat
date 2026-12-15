@@ -1,0 +1,32 @@
+{
+  "plan_sha256": "79076d550ce069234ada7cdd86e190a3250311597f82721599d647f32ad86a5e",
+  "provider": "DirectML adapter 1",
+  "rejected": {
+    "test:梗图:phash": 24,
+    "test:梗图:cohort_overlap": 1,
+    "train:截图:embedding": 9,
+    "train:截图:cohort_overlap": 75,
+    "train:截图:phash": 2,
+    "train:插画:exact": 35,
+    "train:梗图:phash": 40,
+    "train:梗图:cohort_overlap": 13,
+    "train:照片:exact": 40,
+    "train:照片:embedding": 11,
+    "train:照片:cohort_overlap": 1
+  },
+  "counts": {
+    "test": {
+      "截图": 20,
+      "插画": 40,
+      "梗图": 35,
+      "照片": 60
+    },
+    "train": {
+      "截图": 500,
+      "插画": 500,
+      "梗图": 500,
+      "照片": 500
+    }
+  },
+  "complete": true
+}

@@ -56,6 +56,7 @@ from typing import Any, Iterable, Protocol, Sequence
 
 import numpy as np
 
+from .sizeprior import SizePrior
 from .types import CHARACTER, GENERAL, RATING, Prediction, TagSet
 
 __all__ = [
@@ -67,6 +68,7 @@ __all__ = [
     "PluginManifest",
     "PluginError",
     "ImageItem",
+    "Scored",
     "Recognizer",
     "RecognizerContext",
     "PluginRegistry",
@@ -114,6 +116,11 @@ class PluginManifest:
     #: literal would reject correct plugins on the most common WD14 export. Read
     #: the real value with `albumcat model`.
     input_dim: int = 0
+    #: Width of the *CLIP* half of the input, when the head wants one. ``0``
+    #: means "WD14 embedding only". With ``semantic_dim = 512`` the head sees
+    #: ``concat(wd14_embedding, clip_vector)`` -- 1,280 numbers -- which is the
+    #: one fusion that measurably beat either feature alone (AUC .855 -> .907).
+    semantic_dim: int = 0
     model: str = ""
     rules: str = ""
     endpoint: str = ""
@@ -182,13 +189,31 @@ class ImageItem:
     ``embedding`` is the WD14 penultimate feature vector (768-d for ViT-B/16),
     present only when the loaded model exposes a ``features`` output; ``feature``
     plugins are skipped without it.
+
+    ``semantic`` is the Chinese-CLIP image vector (512-d), filled in only when a
+    plugin declares ``semantic_dim`` -- the two towers disagree enough that
+    concatenating them is worth a second encoder pass, but nobody else needs it.
     """
 
     path: str = ""
     asset_id: str = ""
     image: Any = None  # PIL.Image.Image
     embedding: np.ndarray | None = None
+    semantic: np.ndarray | None = None
     base: TagSet = field(default_factory=TagSet)
+    # The *original* dimensions, when the caller knows them. They are no longer
+    # recoverable from ``image`` on the phone's path -- the payload is a 448 px
+    # square by then -- which is why they travel separately, and why 0 (unknown)
+    # has to be distinguishable from "small".
+    width: int = 0
+    height: int = 0
+
+    @property
+    def long_edge(self) -> int:
+        """Longest side in original pixels, or 0 when the caller did not say."""
+        if self.width <= 0 or self.height <= 0:
+            return 0
+        return max(self.width, self.height)
 
     def preview_bytes(self, fmt: str = "JPEG", quality: int = 85) -> bytes:
         if self.image is None:
@@ -211,12 +236,34 @@ class Recognizer(Protocol):
     def available(self) -> tuple[bool, str]: ...
 
 
+@dataclass(frozen=True)
+class Scored:
+    """A recogniser's scores: the head's own output and what the prior made of it.
+
+    ``adjusted`` equals ``raw`` whenever no size prior applies (no prior in the
+    manifest, or the caller did not report the original dimensions), so a caller
+    can always display ``adjusted`` and diff it against ``raw`` to see whether
+    resolution changed anything.
+    """
+
+    raw: list[tuple[str, float]] = field(default_factory=list)
+    adjusted: list[tuple[str, float]] = field(default_factory=list)
+    delta: float = 0.0
+
+
 class _Base:
     """Shared bookkeeping; subclasses implement ``_predict``."""
 
     def __init__(self, manifest: PluginManifest, context: RecognizerContext) -> None:
         self.manifest = manifest
         self.context = context
+        self.exclusive = bool(manifest.extra.get("exclusive"))
+        # A head may be trained on WD14 features, CLIP features, or both stacked;
+        # ``semantic_dim`` is what tells the pipeline to run the second tower.
+        self.semantic_dim = int(manifest.semantic_dim or 0)
+        # Resolution is invisible to a model that only ever sees a 448 px square,
+        # so a plugin may declare an explicit logit shift on one label instead.
+        self.size_prior = SizePrior.from_manifest(manifest.extra.get("size_prior"))
         self._loaded = False
         self._reason = ""
 
@@ -236,20 +283,89 @@ class _Base:
             raise PluginError(f"plugin {self.manifest.id} unavailable: {reason}")
         return list(self._predict(item))
 
+    def scores(self, item: ImageItem) -> list[tuple[str, float]]:
+        """Every score this recogniser computed, **before** the threshold.
+
+        The pipeline only ever needs the filtered answer, but a human looking at
+        a classifier needs the runner-up too: 「梗图 0.48 对 插画 0.51」 is a very
+        different situation from 「梗图 0.02」, and the phone's tag list collapses
+        both into the same single word. Recognisers with nothing to show return
+        an empty list.
+
+        Size priors are already folded in: this is what the product will do.
+        """
+        return self.scored(item).adjusted
+
+    def scored(self, item: ImageItem) -> "Scored":
+        """Raw head output and the prior-adjusted version, computed in one pass."""
+        ok, _reason = self.available()
+        if not ok:
+            return Scored()
+        try:
+            raw = [(str(key), float(score)) for key, score in self._scores(item)]
+        except NotImplementedError:
+            return Scored()
+        if self.size_prior is None or not raw:
+            return Scored(raw=raw, adjusted=raw)
+        delta = self.size_prior.delta(item.long_edge)
+        adjusted = self.size_prior.apply(raw, item.long_edge)
+        if delta != 0.0:
+            before = max(raw, key=lambda pair: pair[1])[0]
+            after = max(adjusted, key=lambda pair: pair[1])[0]
+            if before != after:
+                # The interesting case, and the one to grep for on a phone: a
+                # head that was sure, turned around by nothing but resolution.
+                log.info(
+                    "plugin %s: size prior flipped %s -> %s at the long edge of %d px",
+                    self.manifest.id,
+                    before,
+                    after,
+                    item.long_edge,
+                )
+        return Scored(raw=raw, adjusted=adjusted, delta=delta)
+
     def _predict(self, item: ImageItem) -> Iterable[Prediction]:
         raise NotImplementedError
 
+    def _scores(self, item: ImageItem) -> Iterable[tuple[str, float]]:
+        raise NotImplementedError
+
     # -- helpers ------------------------------------------------------- #
+    def _input_vector(self, item: ImageItem) -> np.ndarray | None:
+        """The vector this head eats: WD14 features, CLIP vector, or both stacked.
+
+        Order matters and is the trainer's: ``concat([embedding, semantic])``.
+        Returning ``None`` means "this image cannot be judged" -- the caller then
+        emits nothing rather than a guess from a half-filled input.
+        """
+        if item.embedding is None:
+            return None
+        parts = [np.asarray(item.embedding, dtype=np.float32).reshape(-1)]
+        if self.semantic_dim:
+            if item.semantic is None:
+                return None
+            semantic = np.asarray(item.semantic, dtype=np.float32).reshape(-1)
+            if semantic.size != self.semantic_dim:
+                raise PluginError(
+                    f"{self.manifest.id}: manifest says semantic_dim "
+                    f"{self.semantic_dim} but the CLIP vector is {semantic.size}-d"
+                )
+            parts.append(semantic)
+        return np.concatenate(parts).reshape(1, -1)
+
     def _predictions(self, keys: Sequence[str], scores: Sequence[float]) -> list[Prediction]:
         threshold = self.manifest.threshold
-        out: list[Prediction] = []
-        for key, score in zip(keys, scores):
-            score = float(score)
-            if score >= threshold:
-                out.append(
-                    Prediction(key, score, self.manifest.target, self.manifest.id)
-                )
-        return out
+        pairs = [(str(key), float(score)) for key, score in zip(keys, scores)]
+        # A softmax head answers "which one", not "how many": keep the winner
+        # only, and keep nothing when even the winner is unsure. A trainer that
+        # exported a softmax writes ``"exclusive": true`` into plugin.json.
+        if self.exclusive and pairs:
+            pairs = [max(pairs, key=lambda pair: pair[1])]
+        return [
+            Prediction(key, score, self.manifest.target, self.manifest.id)
+            for key, score in pairs
+            if score >= threshold
+        ]
 
 
 # --------------------------------------------------------------------------- #
@@ -321,9 +437,13 @@ class OnnxHeadRecognizer(_Base):
         return True, ""
 
     def _predict(self, item: ImageItem) -> list[Prediction]:
-        if item.embedding is None:
+        scores = self.scores(item)
+        return self._predictions([key for key, _ in scores], [value for _, value in scores])
+
+    def _scores(self, item: ImageItem) -> list[tuple[str, float]]:
+        vector = self._input_vector(item)
+        if vector is None:
             return []
-        vector = np.asarray(item.embedding, dtype=np.float32).reshape(1, -1)
         raw = np.asarray(
             self.session.run([self._output_name], {self._input_name: vector})[0]
         ).reshape(-1)
@@ -335,7 +455,7 @@ class OnnxHeadRecognizer(_Base):
                 f"{self.manifest.id}: head produced {len(raw)} scores for "
                 f"{len(self.labels)} labels"
             )
-        return self._predictions(self.labels, raw)
+        return [(label, float(score)) for label, score in zip(self.labels, raw)]
 
 
 class RemoteRecognizer(_Base):
@@ -584,6 +704,11 @@ class PluginRegistry:
     def needs_embedding(self) -> bool:
         return any(r.manifest.kind in EMBEDDING_KINDS for r in self.recognizers)
 
+    @property
+    def needs_semantic(self) -> bool:
+        """True when some head wants the CLIP vector as well as WD14's."""
+        return any(getattr(r, "semantic_dim", 0) for r in self.recognizers)
+
     def rules(self) -> list[Any]:
         return list(self.rule_bundles)
 
@@ -608,6 +733,7 @@ class PluginRegistry:
         for manifest in self._manifests:
             rec = next((r for r in self.recognizers if r.manifest.id == manifest.id), None)
             ok, reason = rec.available() if rec is not None else (False, "not loaded")
+            prior = getattr(rec, "size_prior", None)
             rows.append(
                 {
                     "id": manifest.id,
@@ -618,6 +744,17 @@ class PluginRegistry:
                     "threshold": manifest.threshold,
                     "ready": ok,
                     "reason": reason,
+                    "size_prior": (
+                        None
+                        if prior is None
+                        else {
+                            "label": prior.label,
+                            "small_edge": prior.small_edge,
+                            "large_edge": prior.large_edge,
+                            "boost": prior.boost,
+                            "suppress": prior.suppress,
+                        }
+                    ),
                 }
             )
         return rows

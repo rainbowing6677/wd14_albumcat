@@ -1,0 +1,24 @@
+{
+  "id": "kind",
+  "kind": "feature",
+  "name": "画面类型",
+  "description": "四类画面分类。保留 WD14 平衡扩容实验的三路 MLP，加入基于 Chinese-CLIP 512 维向量训练的分数校正层。",
+  "version": "balanced-clip-v1",
+  "target": "tag",
+  "priority": 10,
+  "threshold": 0.5,
+  "labels": ["截图", "插画", "梗图", "照片"],
+  "input_dim": 1280,
+  "semantic_dim": 512,
+  "model": "head-balanced-clip.onnx",
+  "sha256": "fed800e20485f3ace412b2ceee2108f2bdc8cd18ef175f812bf2b9e47e108e31",
+  "exclusive": true,
+  "activation": "softmax",
+  "size_prior": {
+    "label": "梗图",
+    "small_edge": 640,
+    "large_edge": 2400,
+    "boost": 0.8,
+    "suppress": -0.4
+  }
+}

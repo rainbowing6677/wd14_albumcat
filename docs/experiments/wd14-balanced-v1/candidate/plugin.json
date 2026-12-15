@@ -1,0 +1,19 @@
+{
+  "id": "kind-balanced-v1",
+  "kind": "feature",
+  "name": "WD14 balanced dataset expansion",
+  "target": "tag",
+  "priority": 10,
+  "threshold": 0.5,
+  "exclusive": true,
+  "activation": "softmax",
+  "labels": [
+    "截图",
+    "插画",
+    "梗图",
+    "照片"
+  ],
+  "input_dim": 768,
+  "model": "head.onnx",
+  "sha256": "98d85076dd571d2d477b86a84fa1810259ce53e25aaad60f61040991a7848238"
+}

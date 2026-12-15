@@ -172,6 +172,22 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             print(r"     build them once with: python tools\export_chinese_clip_onnx.py")
             print("     (tagging is unaffected -- GET /semantic reports available: false)")
 
+    print("\nocr (optional)")
+    if not cfg.ocr.enabled:
+        print("  disabled in config ([ocr] enabled = false)")
+    else:
+        from .ocr import OcrEngine
+
+        info = OcrEngine(cfg.ocr).info()
+        if info.available:
+            cap = f"{info.max_side} px" if info.max_side else "uncapped"
+            print(f"  -> {info.engine}, longest edge {cap}, drop below score {info.min_score}")
+            print("     costs ~2 s per photo and only runs when a request sets include_ocr")
+        else:
+            print(f"  [--]   not available: {info.reason}")
+            print('     install it with:  pip install -e ".[ocr]"   (Windows: tools\\install_deps.cmd)')
+            print("     (tagging and search are unaffected -- GET /ocr reports available: false)")
+
     print("\nphone")
     from .firewall import preflight
     from .server import _lan_ips
@@ -212,6 +228,15 @@ def cmd_plugins(args: argparse.Namespace) -> int:
             f"{row['priority']:5d} {row['threshold']:5.2f}  {row['ready']}"
             + (f"  ({row['reason']})" if not row["ready"] and row["reason"] else "")
         )
+        # A size prior is invisible in the scores until you know it is there, so
+        # print it next to the threshold it quietly competes with.
+        prior = row.get("size_prior")
+        if prior:
+            print(
+                f"{'':24s} size prior: {prior['label']} "
+                f"{prior['boost']:+.2f} at <= {prior['small_edge']} px, "
+                f"{prior['suppress']:+.2f} at >= {prior['large_edge']} px"
+            )
     for plugin_id, reason in registry.errors:
         print(f"  ERROR {plugin_id}: {reason}")
     return 0
@@ -348,6 +373,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         port=args.port,
         token=args.token or "",
         warmup=not args.no_warmup,
+        truth_dir=args.truth_dir or "",
     )
     return 0
 
@@ -412,6 +438,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="require this value in X-Albumcat-Token (default: no auth, LAN only)",
     )
     p.add_argument("--no-warmup", action="store_true", help="skip the warmup inference")
+    p.add_argument(
+        "--truth-dir",
+        default="",
+        help="folder of per-class subfolders; /ui then prints the accuracy of this run",
+    )
     p.set_defaults(func=cmd_serve)
 
     return parser

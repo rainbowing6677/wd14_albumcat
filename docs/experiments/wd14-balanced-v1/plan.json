@@ -1,0 +1,109 @@
+{
+  "seed": 20261201,
+  "quota": {
+    "test": {
+      "截图": 20,
+      "插画": 40,
+      "梗图": 35,
+      "照片": 60
+    },
+    "train": {
+      "截图": 500,
+      "插画": 500,
+      "梗图": 500,
+      "照片": 500
+    }
+  },
+  "test": [
+    {
+      "label": "截图",
+      "uri": "https://github.com/waltteri/desktop-ui-dataset/tree/f19dcb9",
+      "archive": "desktop-ui-recovered.zip",
+      "pattern": "*/images/*"
+    },
+    {
+      "label": "照片",
+      "uri": "https://github.com/ultralytics/assets/releases/download/v0.0.0/coco128.zip",
+      "archive": "coco128.zip",
+      "pattern": "*/images/train2017/*"
+    },
+    {
+      "label": "插画",
+      "uri": "legacy_albumcat_evaluation_archive",
+      "manifest": "data/manifests/wd14_legacy_eval.jsonl"
+    },
+    {
+      "label": "梗图",
+      "uri": "https://github.com/zhaoolee/ChineseBQB/tree/85f369bb520c44147c7bfc7ee1abf77cface46d1",
+      "archive": "stickers-test.zip",
+      "pattern": "*BQB/*"
+    }
+  ],
+  "train": [
+    {
+      "label": "截图",
+      "uri": "https://userinterfaces.aalto.fi/enrico/resources/screenshots.zip",
+      "archive": "enrico-screens-recovered.zip",
+      "pattern": "*",
+      "exclude_stems": [
+        "72201",
+        "19141",
+        "1986",
+        "68484",
+        "2081",
+        "38375",
+        "41602",
+        "1130",
+        "9371",
+        "64395"
+      ]
+    },
+    {
+      "label": "截图",
+      "uri": "https://userinterfaces.aalto.fi/enrico/resources/screenshots.zip",
+      "archive": "enrico-ranged.zip",
+      "pattern": "*",
+      "exclude_stems": [
+        "72201",
+        "19141",
+        "1986",
+        "68484",
+        "2081",
+        "38375",
+        "41602",
+        "1130",
+        "9371",
+        "64395"
+      ]
+    },
+    {
+      "label": "插画",
+      "uri": "legacy_albumcat_illustration_archive",
+      "manifest": "data/manifests/wd14_legacy_train.jsonl"
+    },
+    {
+      "label": "梗图",
+      "uri": "https://github.com/zhaoolee/ChineseBQB/tree/85f369bb520c44147c7bfc7ee1abf77cface46d1",
+      "archive": "stickers-train.zip",
+      "pattern": "*BQB/*"
+    },
+    {
+      "label": "照片",
+      "uri": "legacy_albumcat_coco_photo_archive",
+      "manifest": "data/manifests/wd14_legacy_train.jsonl"
+    },
+    {
+      "label": "照片",
+      "uri": "https://github.com/garythung/trashnet/tree/6fa2b87",
+      "archive": "trashnet-recovered.zip",
+      "pattern": "*",
+      "limit": 180
+    },
+    {
+      "label": "照片",
+      "uri": "https://github.com/ardamavi/Sign-Language-Digits-Dataset/tree/4b09433",
+      "archive": "asl-recovered.zip",
+      "pattern": "*/Dataset/*"
+    }
+  ]
+}

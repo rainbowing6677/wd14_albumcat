@@ -26,6 +26,8 @@ Endpoints
     POST /plan_batch  [{...}, ...] -> [{...}, ...]
     POST /encode_text  {"text": "沙滩"} -> one query vector
     POST /query     {"text": "黑暗的初音未来"} -> tags named + vector of the rest
+    GET  /ui        the web page for looking at the classifiers by hand
+    POST /classify  one image -> every class score, not just the winner
 
 Semantic search splits across the two machines on purpose: the PC runs the
 image tower once per photo (it is the expensive half) and hands the vector
@@ -78,6 +80,8 @@ from .semantic import (
 )
 from .tagdict import TagDictionary, load_dictionary
 from .tagfields import plan_to_tag_fields
+from .truth import build_truth_map
+from .webui import INDEX_HTML
 
 __all__ = ["TaggingService", "serve"]
 
@@ -85,6 +89,9 @@ log = logging.getLogger("albumcat.server")
 
 PLAN_VERSION = 1
 MAX_BODY = 32 * 1024 * 1024  # a 448px thumbnail is ~50 KB; 32 MB is pure paranoia
+# the web UI batches drops; each image is ~100 KB of base64 after the browser
+# rescales it, so 24 per request is still far under MAX_BODY
+MAX_CLASSIFY_IMAGES = 24
 
 
 def _lan_ips() -> list[str]:
@@ -111,12 +118,21 @@ def _lan_ips() -> list[str]:
 class TaggingService:
     """Loads the model once and answers plan requests."""
 
-    def __init__(self, config: Config, *, warmup: bool = True) -> None:
+    def __init__(self, config: Config, *, warmup: bool = True, truth_dir: str = "") -> None:
         self.config = config
-        self.pipeline = Pipeline(config, tagger=load_tagger(config, warmup=warmup))
+        # optional: a folder tree whose subfolders name the four classes, so the
+        # page can score itself instead of just looking pretty
+        self.truth_dir = str(truth_dir or "")
         # Chinese-CLIP is optional: a missing model leaves `available` False and
-        # the tagging endpoints keep working exactly as before.
+        # the tagging endpoints keep working exactly as before. It is built
+        # *before* the pipeline so a plugin that consumes CLIP vectors can use
+        # the very same encoder instead of loading a second copy.
         self.semantic = SemanticEncoder(config.semantic)
+        self.pipeline = Pipeline(
+            config,
+            tagger=load_tagger(config, warmup=warmup),
+            semantic=self.semantic,
+        )
         self.ocr = OcrEngine(config.ocr)
         # OCR is keyed by image digest and cached separately from the tag
         # payload: the tag payload must stay byte-identical for clients that
@@ -128,6 +144,10 @@ class TaggingService:
         self.cache_hits = 0
         self.started = time.time()
         self._tagdict: TagDictionary | None = None
+        # Whether any client has ever told us an original size. Logged once, so a
+        # phone running a build that predates the size prior is diagnosable from
+        # the server side instead of looking like "the prior does nothing".
+        self._size_seen = False
 
     # -- introspection ----------------------------------------------------- #
 
@@ -213,6 +233,8 @@ class TaggingService:
         include_vector: bool = False,
         include_ocr: bool = False,
         vector_dtype: str | None = None,
+        width: int = 0,
+        height: int = 0,
     ) -> dict:
         """Tag one already-encoded image and return the finished tag set.
 
@@ -224,11 +246,20 @@ class TaggingService:
         ``vector_dtype`` overrides the configured wire format per request --
         a client that can memory-map float32 (``Float32List.view``) asks for
         that instead of decoding half-floats by hand.
+
+        ``width``/``height`` are the photo's original pixels, used only by a
+        plugin's size prior. They are deliberately **not** derived from ``data``:
+        the phone sends a 448 px thumbnail, and 448 px is exactly what a meme
+        looks like.
         """
         dtype = vector_dtype or self.config.semantic.dtype
         if dtype not in ("float16", "float32"):
             raise ValueError(f"unsupported vector_dtype: {dtype}")
         from PIL import Image  # local import: keeps module import cheap
+
+        if not self._size_seen and width > 0 and height > 0:
+            self._size_seen = True
+            log.info("size prior: first original size reported %dx%d (%s)", width, height, name)
 
         digest = hashlib.sha256(data).hexdigest()
         started = time.perf_counter()
@@ -254,7 +285,12 @@ class TaggingService:
         # onnxruntime sessions are thread-safe, but serialising here keeps the
         # GPU from being oversubscribed when several phones sync at once.
         with self._lock:
-            plan, tagset = self.pipeline.plan_image(image, asset_id=asset_id, path=name)
+            plan, tagset = self.pipeline.plan_image(
+                image,
+                asset_id=asset_id,
+                path=name,
+                origin_size=(int(width), int(height)),
+            )
             semantic_block = self._semantic_block(image, dtype)
             # OCR shares the lock even though it runs on CPU: two phones
             # syncing at once would otherwise start two OCR jobs per core and
@@ -315,6 +351,118 @@ class TaggingService:
             result["ocr"] = ocr_block
         return result
 
+    def classify_bytes(
+        self,
+        data: bytes,
+        *,
+        asset_id: str = "",
+        name: str = "",
+        width: int = 0,
+        height: int = 0,
+        include_index: bool = False,
+    ) -> dict:
+        """One image, scored for a **human**: every class, not just the winner.
+
+        ``/plan`` deliberately answers only what the phone stores, and for an
+        exclusive head that is one word -- which makes "梗图被判成插画"
+        impossible to argue about from the phone's side. This is the same
+        pipeline with the threshold left off, so the runner-up is visible
+        (see ``/ui``).
+
+        ``width``/``height`` are the original pixels, which the browser page does
+        send (it remembers them before downscaling). They drive the size prior;
+        leaving them out is honest -- the classifier then says what it thinks from
+        the picture alone. The gallery can also request a tag index and a CLIP
+        vector in the same pass.
+        """
+        from PIL import Image  # local import: keeps module import cheap
+
+        started = time.perf_counter()
+        try:
+            with Image.open(io.BytesIO(data)) as im:
+                im.load()
+                image = im.convert("RGBA" if im.mode in ("RGBA", "LA", "P") else "RGB")
+        except Exception as exc:  # noqa: BLE001 - any decode failure is a bad request
+            raise ValueError(f"cannot decode image: {type(exc).__name__}: {exc}") from exc
+
+        with self._lock:
+            plan, tagset, item = self.pipeline.inspect_image(
+                image,
+                asset_id=asset_id,
+                path=name,
+                # Explicit, even when unknown: the decode above used the bytes the
+                # browser sent, which are downscaled, so falling back to
+                # ``image.size`` here would feed the size prior a lie.
+                origin_size=(int(width), int(height)),
+            )
+
+            if include_index:
+                if item is not None and item.semantic is not None:
+                    semantic = self._pack_semantic(item.semantic, "float32")
+                elif not self.pipeline.registry.needs_semantic:
+                    semantic = self._semantic_block(image, "float32")
+                else:
+                    semantic = None
+
+        flat, hierarchical = plan_to_tag_fields(plan, self.config.publish)
+        classifiers: list[dict] = []
+        for recognizer in self.pipeline.registry.recognizers:
+            manifest = recognizer.manifest
+            if not manifest.labels or item is None:
+                continue
+            scored = recognizer.scored(item)
+            if not scored.adjusted:
+                continue
+            prior = getattr(recognizer, "size_prior", None)
+            best = max(scored.adjusted, key=lambda pair: pair[1])
+            classifiers.append({
+                "id": manifest.id,
+                "name": manifest.name or manifest.id,
+                "exclusive": bool(getattr(recognizer, "exclusive", False)),
+                "threshold": manifest.threshold,
+                "labels": [label for label, _ in scored.adjusted],
+                "scores": [round(score, 4) for _, score in scored.adjusted],
+                # the head's own opinion, so a person can see what the size prior
+                # did -- equal to ``scores`` when it did nothing
+                "raw_scores": [round(score, 4) for _, score in scored.raw],
+                "size_prior": (
+                    {"label": prior.label, "delta": round(scored.delta, 3)}
+                    if prior is not None and scored.delta != 0.0
+                    else None
+                ),
+                "picked": best[0] if best[1] >= manifest.threshold else None,
+            })
+
+        response = {
+            "ok": True,
+            "id": asset_id,
+            "name": name,
+            "ms": round((time.perf_counter() - started) * 1000, 1),
+            "size": {"width": int(width), "height": int(height)},
+            "classifiers": classifiers,
+            # the same lists the phone would store, trimmed for a small card
+            "tags": flat[:24],
+            "hierarchical": hierarchical[:6],
+            "characters": [
+                {"label": p.display, "score": round(p.score, 4)} for p in tagset.characters[:6]
+            ],
+            "rating": plan.star_rating if self.config.publish.write_star_rating else 0,
+            "needs_review": plan.needs_review,
+            "notes": list(plan.notes)[:6],
+        }
+        if include_index:
+            search_tags = [*flat, *hierarchical]
+            dictionary = self.tagdict
+            for prediction in (*tagset.general, *tagset.characters):
+                search_tags.extend((
+                    prediction.key, prediction.display, dictionary.chinese(prediction.key),
+                ))
+            response["index"] = {
+                "tags": list(dict.fromkeys(tag for tag in search_tags if tag)),
+                "semantic": semantic,
+            }
+        return response
+
     # -- ocr --------------------------------------------------------------- #
 
     def _ocr_cached(self, digest: str, image) -> dict | None:
@@ -348,6 +496,22 @@ class TaggingService:
         info["ok"] = True
         return info
 
+    # -- ground truth ------------------------------------------------------ #
+
+    def truth_view(self) -> dict:
+        """Which class each sample file really is, so the page can score itself.
+
+        Off by default: only ``--truth-dir`` turns it on, because scanning a
+        folder is meaningless without one.
+        """
+        if not self.truth_dir:
+            return {"ok": False, "reason": "没有设 --truth-dir，页面算不出准确度"}
+        info = build_truth_map(self.truth_dir)
+        if not info.get("exists"):
+            return {"ok": False, "reason": f"标准答案目录不存在：{info.get('dir')}"}
+        info["ok"] = True
+        return info
+
     # -- semantic ---------------------------------------------------------- #
 
     def _semantic_block(self, image, dtype: str | None = None) -> dict | None:
@@ -364,7 +528,9 @@ class TaggingService:
         except Exception as exc:  # noqa: BLE001 - degrade, never abort
             log.warning("semantic encode failed: %s", exc)
             return None
-        dtype = dtype or self.config.semantic.dtype
+        return self._pack_semantic(vector, dtype or self.config.semantic.dtype)
+
+    def _pack_semantic(self, vector, dtype: str) -> dict:
         return {
             "model": self.config.semantic.model_id,
             "dim": int(vector.shape[0]),
@@ -378,7 +544,11 @@ class TaggingService:
         return apply_vector_policy(payload, include_vector, dtype)
 
     def semantic_info(self) -> dict:
-        return {"ok": True, **self.semantic.info().to_dict()}
+        return {
+            "ok": True,
+            "text_available": self.semantic.text_available,
+            **self.semantic.info().to_dict(),
+        }
 
     def encode_text(self, text: str, dtype: str | None = None) -> dict:
         """Encode one query phrase. Raises SemanticUnavailable when text is off."""
@@ -472,6 +642,17 @@ class _Handler(BaseHTTPRequestHandler):
     def _error(self, code: int, message: str, *, asset_id: str = "") -> None:
         self._send(code, {"ok": False, "id": asset_id, "error": message})
 
+    def _send_html(self, html: str) -> None:
+        body = html.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        # the page is one string in this process; a stale copy would drift from
+        # the code that served it, so never let the browser keep it
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _authed(self) -> bool:
         if not self.token:
             return True
@@ -505,14 +686,20 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/ocr":
             self._send(200, self.service.ocr_info())
             return
+        if path == "/truth":
+            self._send(200, self.service.truth_view())
+            return
         if path == "/semantic/model":
             self._send_model()
+            return
+        if path == "/ui":
+            self._send_html(INDEX_HTML)
             return
         self._error(404, f"no such endpoint: {path}")
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path.rstrip("/")
-        if path not in ("/plan", "/plan_batch", "/encode_text", "/query"):
+        if path not in ("/plan", "/plan_batch", "/encode_text", "/query", "/classify"):
             self._error(404, f"no such endpoint: {path}")
             return
         if not self._authed():
@@ -535,6 +722,8 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(200, self._handle_query(raw))
             elif path == "/plan":
                 self._send(200, self._handle_one(raw, ctype))
+            elif path == "/classify":
+                self._send(200, self._handle_classify(raw))
             else:
                 self._send(200, self._handle_batch(raw, ctype))
         except SemanticUnavailable as exc:
@@ -570,6 +759,8 @@ class _Handler(BaseHTTPRequestHandler):
             include_vector=bool(obj.get("include_vector", False)),
             include_ocr=bool(obj.get("include_ocr", False)),
             vector_dtype=(str(obj["vector_dtype"]) if obj.get("vector_dtype") else None),
+            width=int(obj.get("width") or 0),
+            height=int(obj.get("height") or 0),
         )
 
     def _send_model(self) -> None:
@@ -642,6 +833,52 @@ class _Handler(BaseHTTPRequestHandler):
             dtype=(str(dtype) if dtype else None),
         )
 
+    def _handle_classify(self, raw: bytes) -> dict:
+        """POST /classify  {"images": [{"id", "name", "image"}, ...]}.
+
+        Always 200 with a per-image ``ok`` flag: the web page drops ten files at
+        once, and one corrupt GIF should not blank the whole grid.
+        """
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"bad JSON: {exc}") from exc
+
+        if isinstance(payload, list):
+            objects = payload
+        elif isinstance(payload, dict):
+            objects = payload.get("images") if "images" in payload else [payload]
+        else:
+            raise ValueError("expected an object with 'images' or a list")
+        if not isinstance(objects, list) or not objects:
+            raise ValueError("no images in request")
+        if len(objects) > MAX_CLASSIFY_IMAGES:
+            raise ValueError(f"at most {MAX_CLASSIFY_IMAGES} images per request")
+
+        items: list[dict] = []
+        for obj in objects:
+            if not isinstance(obj, dict):
+                raise ValueError("each image must be an object")
+            image = obj.get("image") or obj.get("data")
+            asset_id = str(obj.get("id") or "")
+            if not isinstance(image, str) or not image:
+                items.append({"ok": False, "id": asset_id, "error": "missing 'image' (base64)"})
+                continue
+            try:
+                items.append(
+                    self.service.classify_bytes(
+                        self._decode_b64(image),
+                        asset_id=asset_id,
+                        name=str(obj.get("name") or ""),
+                        width=int(obj.get("width") or 0),
+                        height=int(obj.get("height") or 0),
+                        include_index=obj.get("index") is True,
+                    )
+                )
+            except ValueError as exc:
+                items.append({"ok": False, "id": asset_id, "error": str(exc)})
+        return {"ok": True, "count": len(items), "items": items}
+
     def _handle_one(self, raw: bytes, ctype: str) -> dict:
         q = self._query()
         if ctype == "application/json" or raw[:1] in (b"{", b"["):
@@ -662,6 +899,8 @@ class _Handler(BaseHTTPRequestHandler):
             asset_id=asset_id,
             name=(q.get("name") or [""])[0],
             size=len(raw),
+            width=int((q.get("width") or ["0"])[0]),
+            height=int((q.get("height") or ["0"])[0]),
         )
 
     def _handle_batch(self, raw: bytes, ctype: str) -> dict:
@@ -727,8 +966,9 @@ def serve(
     port: int = 8899,
     token: str = "",
     warmup: bool = True,
+    truth_dir: str = "",
 ) -> None:
-    service = TaggingService(config, warmup=warmup)
+    service = TaggingService(config, warmup=warmup, truth_dir=truth_dir)
     httpd = ThreadingHTTPServer((host, port), make_handler(service, token))
     httpd.daemon_threads = True
 
@@ -740,6 +980,8 @@ def serve(
         log.warning("no token set - anyone on this LAN can use the model (--token to lock it)")
     _warn_if_firewalled(host, port, ips)
     log.info("model: %s", (service.tagger.describe() if service.tagger else "none"))
+    if truth_dir:
+        log.info("ground truth: %s (the /ui page will score itself)", truth_dir)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
